@@ -33,7 +33,7 @@ yt-dlp is powerful, but its command-line interface can be intimidating. **ytdlp-
 - Real-time download progress bar showing percentage, downloaded/total size, speed, ETA, and **Cancel** control
 - Optional thumbnail embedding, metadata embedding, subtitle download, and playlist mode toggle
 - Native OS folder picker with persistent settings and 1-click **Open** folder button
-- **1-click `yt-dlp` Install & Update** directly from official GitHub Releases, plus automatic `yt-dlp` & `FFmpeg` detection
+- **1-click `yt-dlp` & `FFmpeg` Install / Update** directly from official GitHub Releases, plus automatic tool detection
 
 ### Authentication & Cookies
 
@@ -70,15 +70,15 @@ Grab the latest binary for your platform from [**Releases**](https://github.com/
 
 | Platform | File |
 |----------|------|
-| Windows (x64) | `ytdlp-rs-windows-x64.exe` |
+| Windows (x64) | `ytdlp-rs-windows-x64.zip` |
 | macOS | *Coming soon* |
 | Linux | *Coming soon* |
 
 ### First Launch
 
-1. Download and run `ytdlp-rs-windows-x64.exe`.
+1. Download `ytdlp-rs-windows-x64.zip`, extract it, and run `ytdlp-rs.exe`.
 2. If `yt-dlp` is not detected, click **Install yt-dlp** in the top bar — it downloads automatically from official releases.
-3. *(Recommended)* Install [FFmpeg](https://ffmpeg.org/download.html) (e.g. `winget install Gyan.FFmpeg` on Windows) so `yt-dlp` can merge 1080p+ streams and convert audio to `MP3` / `M4A` / `FLAC`.
+3. *(Recommended)* If `ffmpeg: Missing` appears, click **Install ffmpeg** in the top bar (or run `winget install Gyan.FFmpeg` on Windows) so `yt-dlp` can merge 1080p+ video+audio streams and convert audio to `MP3` / `M4A` / `FLAC`.
 4. Choose your **download folder**, paste a URL, click **Fetch Info**, select your quality, and hit **Download**.
 
 ### Using Cookies (TikTok, X, Instagram & YouTube)
@@ -99,6 +99,24 @@ Platforms like TikTok, X (Twitter), Instagram, and age-restricted YouTube videos
 
 > [!NOTE]
 > All `cookies/*.txt` files are excluded in [`.gitignore`](.gitignore) so personal sessions are never pushed to GitHub. Never share your cookie files publicly.
+
+## Troubleshooting
+
+### Windows shows "Windows protected your PC" (SmartScreen)
+Because `ytdlp-rs` is an unsigned open-source binary, Windows Defender SmartScreen may warn you on first launch:
+1. Click **More info** → **Run anyway**.
+2. Alternatively, right-click `ytdlp-rs.exe` → **Properties** → check **Unblock** at the bottom → **Apply** → **OK**.
+
+### `ffmpeg: Missing` or video & audio are not merged
+High-resolution streams (720p/1080p/4K) and audio conversions (`MP3`, `M4A`, `FLAC`) require `ffmpeg`:
+- Click **Install ffmpeg** in the top bar to download and install it automatically into the app data folder.
+- Or install it system-wide on Windows via `winget install Gyan.FFmpeg`.
+
+### Download fails with `OSError: [Errno 22] Invalid argument` or garbled Unicode titles
+- Fixed in **v0.1.1**: `ytdlp-rs` now forces UTF-8 I/O for `yt-dlp`, uses lossy UTF-8 pipe reading, and loads OS fallback fonts for Vietnamese and other Unicode characters. Please update to **v0.1.1** or later.
+
+### Private, age-restricted, or bot-checked videos fail
+- Expand **Account & Cookies**, export cookies into `cookies/<platform>.txt` (or choose **Cookies from Browser**), and retry.
 
 ## Tech Stack
 
