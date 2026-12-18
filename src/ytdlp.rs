@@ -22,6 +22,7 @@ const PROGRESS_PREFIX: &str = "YTDLP_PROG|";
 pub enum WorkerEvent {
     ToolsChecked(crate::deps::ToolStatus),
     YtdlpDownloaded(Result<std::path::PathBuf, String>),
+    FfmpegDownloaded(Result<std::path::PathBuf, String>),
     MetadataFetched(Result<MediaInfo, String>),
     ThumbnailLoaded(Result<(usize, usize, Vec<u8>), String>),
     DownloadLog(String),
@@ -31,9 +32,39 @@ pub enum WorkerEvent {
 
 fn hidden_command(program: &Path) -> Command {
     let mut cmd = Command::new(program);
+    cmd.stdin(Stdio::null())
+        .env("PYTHONUTF8", "1")
+        .env("PYTHONIOENCODING", "utf-8:replace");
+    if let Some(bin_dir) = crate::config::AppConfig::data_bin_dir() {
+        let sep = if cfg!(windows) { ";" } else { ":" };
+        let existing_path = std::env::var_os("PATH").unwrap_or_default();
+        let new_path = format!("{}{}{}", bin_dir.display(), sep, existing_path.to_string_lossy());
+        cmd.env("PATH", new_path);
+    }
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
     cmd
+}
+
+/// Read lines from a pipe using lossy UTF-8 decoding so non-UTF-8 output
+/// from child processes never terminates the reader and closes the pipe early.
+fn read_lossy_lines<R: Read>(pipe: R, mut on_line: impl FnMut(String)) {
+    let mut reader = BufReader::new(pipe);
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf) {
+            Ok(0) => break,
+            Ok(_) => {
+                while matches!(buf.last(), Some(b'\n' | b'\r')) {
+                    buf.pop();
+                }
+                let line = String::from_utf8_lossy(&buf).into_owned();
+                on_line(line);
+            }
+            Err(_) => break,
+        }
+    }
 }
 
 pub fn fetch_media_info(
@@ -395,15 +426,14 @@ pub fn run_download(
     let rp_out = Arc::clone(&repaint);
     let out_handle = thread::spawn(move || {
         if let Some(pipe) = stdout {
-            let reader = BufReader::new(pipe);
-            for line in reader.lines().map_while(Result::ok) {
+            read_lossy_lines(pipe, |line| {
                 if let Some(prog) = parse_progress_line(&line) {
                     let _ = tx_out.send(WorkerEvent::DownloadProgress(prog));
                 } else if !line.trim().is_empty() {
                     let _ = tx_out.send(WorkerEvent::DownloadLog(line));
                 }
                 rp_out();
-            }
+            });
         }
     });
 
@@ -412,14 +442,13 @@ pub fn run_download(
     let err_handle = thread::spawn(move || {
         let mut last_err = String::new();
         if let Some(pipe) = stderr {
-            let reader = BufReader::new(pipe);
-            for line in reader.lines().map_while(Result::ok) {
+            read_lossy_lines(pipe, |line| {
                 if !line.trim().is_empty() {
                     last_err = line.clone();
                     let _ = tx_err.send(WorkerEvent::DownloadLog(format!("[stderr] {line}")));
                     rp_err();
                 }
-            }
+            });
         }
         last_err
     });
@@ -484,5 +513,16 @@ mod tests {
         assert!((p.percent - 42.5).abs() < 0.01);
         assert!(p.status.contains("5.20MiB/s"));
         assert!(p.status.contains("00:12"));
+    }
+
+    #[test]
+    fn read_lossy_lines_survives_non_utf8() {
+        let data: &[u8] = b"first line\r\nnon-utf8: \xff\xfe\xf4\r\nthird line\n";
+        let mut lines = Vec::new();
+        read_lossy_lines(data, |line| lines.push(line));
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0], "first line");
+        assert!(lines[1].starts_with("non-utf8: "));
+        assert_eq!(lines[2], "third line");
     }
 }

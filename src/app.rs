@@ -3,7 +3,7 @@ use crate::auth::{
     scan_cookie_slots, AuthConfig, CookieSlotStatus,
 };
 use crate::config::AppConfig;
-use crate::deps::{detect_tools, download_latest_ytdlp, ToolStatus};
+use crate::deps::{detect_tools, download_latest_ffmpeg, download_latest_ytdlp, ToolStatus};
 use crate::models::{
     AudioFormat, AuthMethod, BrowserChoice, DownloadMode, DownloadOptions, DownloadProgress,
     MediaInfo, Platform, QualityPreset, VideoContainer,
@@ -30,6 +30,7 @@ pub struct YtdlpApp {
     tools: ToolStatus,
     checking_tools: bool,
     updating_ytdlp: bool,
+    updating_ffmpeg: bool,
 
     // Preview state
     fetching_info: bool,
@@ -63,6 +64,7 @@ enum BannerKind {
 impl YtdlpApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let config = AppConfig::load();
+        configure_fallback_fonts(&cc.egui_ctx);
         apply_theme(&cc.egui_ctx, config.dark_mode);
 
         // Ensure cookies/ folder & platform template files exist locally
@@ -88,6 +90,7 @@ impl YtdlpApp {
             tools: ToolStatus::default(),
             checking_tools: false,
             updating_ytdlp: false,
+            updating_ffmpeg: false,
             fetching_info: false,
             media_info: None,
             thumbnail_tex: None,
@@ -144,6 +147,23 @@ impl YtdlpApp {
         thread::spawn(move || {
             let res = download_latest_ytdlp();
             let _ = tx.send(WorkerEvent::YtdlpDownloaded(res));
+            ctx.request_repaint();
+        });
+    }
+
+    fn trigger_ffmpeg_download(&mut self, ctx: egui::Context) {
+        if self.updating_ffmpeg {
+            return;
+        }
+        self.updating_ffmpeg = true;
+        self.status_banner = Some((
+            BannerKind::Info,
+            "Downloading and extracting ffmpeg (this may take a moment)...".to_string(),
+        ));
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let res = download_latest_ffmpeg();
+            let _ = tx.send(WorkerEvent::FfmpegDownloaded(res));
             ctx.request_repaint();
         });
     }
@@ -281,6 +301,21 @@ impl YtdlpApp {
                         }
                     }
                 }
+                WorkerEvent::FfmpegDownloaded(res) => {
+                    self.updating_ffmpeg = false;
+                    match res {
+                        Ok(path) => {
+                            self.status_banner = Some((
+                                BannerKind::Success,
+                                format!("ffmpeg installed successfully ({})", path.display()),
+                            ));
+                            self.trigger_tool_check(ctx.clone());
+                        }
+                        Err(err) => {
+                            self.status_banner = Some((BannerKind::Error, err));
+                        }
+                    }
+                }
                 WorkerEvent::MetadataFetched(res) => {
                     self.fetching_info = false;
                     match res {
@@ -356,10 +391,25 @@ impl YtdlpApp {
 
                 ui.separator();
 
-                // ffmpeg badge
-                if self.tools.ffmpeg_available {
-                    pill(ui, "ffmpeg: OK", Color32::from_rgb(34, 139, 87));
+                // ffmpeg badge & Install button
+                if self.updating_ffmpeg {
+                    ui.spinner();
+                    ui.label("Installing ffmpeg...");
+                } else if self.tools.ffmpeg_available {
+                    let tip = self
+                        .tools
+                        .ffmpeg_version
+                        .as_deref()
+                        .unwrap_or("ffmpeg is installed and ready.");
+                    pill(ui, "ffmpeg: OK", Color32::from_rgb(34, 139, 87)).on_hover_text(tip);
                 } else {
+                    if ui
+                        .small_button("Install ffmpeg")
+                        .on_hover_text("1-click download ffmpeg for merging 1080p+ video and audio conversion")
+                        .clicked()
+                    {
+                        self.trigger_ffmpeg_download(ctx.clone());
+                    }
                     pill(ui, "ffmpeg: Missing", Color32::from_rgb(185, 110, 20))
                         .on_hover_text("Install ffmpeg to merge 1080p+ video and convert audio (MP3/M4A/FLAC).");
                 }
@@ -1097,6 +1147,46 @@ impl eframe::App for YtdlpApp {
                 self.render_footer(ui, ctx);
             });
         });
+    }
+}
+
+/// Register an OS system font as a fallback so Vietnamese and other Unicode
+/// characters render cleanly instead of missing-glyph boxes.
+fn configure_fallback_fonts(ctx: &egui::Context) {
+    let candidates: &[&str] = if cfg!(windows) {
+        &[
+            r"C:\Windows\Fonts\segoeui.ttf",
+            r"C:\Windows\Fonts\arial.ttf",
+            r"C:\Windows\Fonts\tahoma.ttf",
+        ]
+    } else if cfg!(target_os = "macos") {
+        &[
+            "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+            "/System/Library/Fonts/Supplemental/Arial.ttf",
+        ]
+    } else {
+        &[
+            "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        ]
+    };
+
+    for path in candidates {
+        if let Ok(bytes) = std::fs::read(path) {
+            let mut fonts = egui::FontDefinitions::default();
+            fonts.font_data.insert(
+                "system_fallback".to_owned(),
+                egui::FontData::from_owned(bytes),
+            );
+            if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+                family.push("system_fallback".to_owned());
+            }
+            if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
+                family.push("system_fallback".to_owned());
+            }
+            ctx.set_fonts(fonts);
+            break;
+        }
     }
 }
 
