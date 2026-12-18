@@ -1,0 +1,64 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+*.pdb
+
+# Cookie files - NEVER commit cookies or session data!
+cookies/*.txt
+cookies/*.cookies
+cookies/*.sqlite
+cookies/*.db
+*.cookies
+cookies.txt
+*_cookies.txt
+
+# Environment & local secrets / configs
+.env
+.env.*
+config.json
+secrets.json
+*.key
+*.pem
+
+# Logs & temporary files
+*.log
+*.tmp
+*.part
+*.ytdl
+
+# Downloaded media test files
+*.mp4
+*.mkv
+*.webm
+*.mov
+*.avi
+*.flv
+*.mp3
+*.m4a
+*.opus
+*.flac
+*.wav
+*.ogg
+*.aac
+*.jpg
+*.jpeg
+*.png
+!assets/*.png
+*.webp
+*.vtt
+*.srt
+
+# Bundled / downloaded binaries (should not be pushed to source repo)
+bin/
+yt-dlp.exe
+yt-dlp
+ffmpeg.exe
+ffprobe.exe
+
+# OS & IDE files
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.swp
