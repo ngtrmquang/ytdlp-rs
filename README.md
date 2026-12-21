@@ -30,6 +30,7 @@ yt-dlp is powerful, but its command-line interface can be intimidating. **ytdlp-
 - Paste a media URL and preview title, thumbnail, uploader, platform, duration, view count, and full format table
 - **Video + Audio** downloads (`MP4`, `MKV`, `WebM`, or `Auto`) with resolution presets (`Best`, `4K`, `1440p`, `1080p`, `720p`, `480p`, `360p`) or exact **Format ID** selection
 - **Audio Only** extraction (`MP3`, `M4A`, `Opus`, `FLAC`, `WAV`)
+- **Time-Range / Clip Download** — download a specific section by start/end time (`seconds`, `MM:SS`, or `HH:MM:SS`) with optional **Exact cut** (`--force-keyframes-at-cuts`) and collision-free clip filenames
 - Real-time download progress bar showing percentage, downloaded/total size, speed, ETA, and **Cancel** control
 - Optional thumbnail embedding, metadata embedding, subtitle download, and playlist mode toggle
 - Native OS folder picker with persistent settings and 1-click **Open** folder button
