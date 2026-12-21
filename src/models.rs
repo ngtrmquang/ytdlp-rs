@@ -331,6 +331,172 @@ impl AuthMethod {
     }
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClipRange {
+    pub start_secs: Option<f64>,
+    pub end_secs: Option<f64>,
+    pub force_keyframes: bool,
+}
+
+impl ClipRange {
+    pub fn parse(
+        start_raw: &str,
+        end_raw: &str,
+        force_keyframes: bool,
+    ) -> Result<Self, String> {
+        let start_trimmed = start_raw.trim();
+        let end_trimmed = end_raw.trim();
+
+        if start_trimmed.is_empty() && end_trimmed.is_empty() {
+            return Err(
+                "Enter at least a Start or End time (e.g. 15, 1:30, or 01:02:30).".to_string(),
+            );
+        }
+
+        let start_secs = if start_trimmed.is_empty() {
+            None
+        } else {
+            Some(parse_timestamp(start_trimmed)?)
+        };
+
+        let end_secs = if end_trimmed.is_empty() {
+            None
+        } else {
+            Some(parse_timestamp(end_trimmed)?)
+        };
+
+        if let (Some(s), Some(e)) = (start_secs, end_secs) {
+            if e <= s {
+                return Err("End time must be greater than Start time.".to_string());
+            }
+        }
+
+        Ok(Self {
+            start_secs,
+            end_secs,
+            force_keyframes,
+        })
+    }
+
+    pub fn ytdlp_section_arg(&self) -> String {
+        let start = self
+            .start_secs
+            .map(format_ytdlp_timestamp)
+            .unwrap_or_else(|| "0".to_string());
+        let end = self
+            .end_secs
+            .map(format_ytdlp_timestamp)
+            .unwrap_or_else(|| "inf".to_string());
+        format!("*{start}-{end}")
+    }
+
+    pub fn filename_tag(&self) -> String {
+        let start = self
+            .start_secs
+            .map(format_filename_timestamp)
+            .unwrap_or_else(|| "00m00s".to_string());
+        let end = self
+            .end_secs
+            .map(format_filename_timestamp)
+            .unwrap_or_else(|| "end".to_string());
+        format!("{start}-{end}")
+    }
+}
+
+pub fn parse_timestamp(raw: &str) -> Result<f64, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Timestamp cannot be empty.".to_string());
+    }
+
+    let parts: Vec<&str> = trimmed.split(':').collect();
+    match parts.as_slice() {
+        [secs_str] => {
+            let secs: f64 = secs_str.parse().map_err(|_| {
+                format!(
+                    "Invalid timestamp '{raw}'. Use seconds (e.g. 90), MM:SS (e.g. 1:30), or HH:MM:SS."
+                )
+            })?;
+            if !secs.is_finite() || secs < 0.0 {
+                return Err(format!("Timestamp '{raw}' must be a non-negative number."));
+            }
+            Ok(secs)
+        }
+        [mins_str, secs_str] => {
+            let mins: u64 = mins_str.parse().map_err(|_| {
+                format!("Invalid minutes in '{raw}'. Use MM:SS (e.g. 1:30).")
+            })?;
+            let secs: f64 = secs_str.parse().map_err(|_| {
+                format!("Invalid seconds in '{raw}'. Use MM:SS (e.g. 1:30).")
+            })?;
+            if !secs.is_finite() || !(0.0..60.0).contains(&secs) {
+                return Err(format!("Seconds in '{raw}' must be between 0 and 59.99."));
+            }
+            Ok(mins as f64 * 60.0 + secs)
+        }
+        [hours_str, mins_str, secs_str] => {
+            let hours: u64 = hours_str.parse().map_err(|_| {
+                format!("Invalid hours in '{raw}'. Use HH:MM:SS (e.g. 01:02:30).")
+            })?;
+            let mins: u64 = mins_str.parse().map_err(|_| {
+                format!("Invalid minutes in '{raw}'. Use HH:MM:SS (e.g. 01:02:30).")
+            })?;
+            let secs: f64 = secs_str.parse().map_err(|_| {
+                format!("Invalid seconds in '{raw}'. Use HH:MM:SS (e.g. 01:02:30).")
+            })?;
+            if mins >= 60 {
+                return Err(format!("Minutes in '{raw}' must be between 0 and 59."));
+            }
+            if !secs.is_finite() || !(0.0..60.0).contains(&secs) {
+                return Err(format!("Seconds in '{raw}' must be between 0 and 59.99."));
+            }
+            Ok(hours as f64 * 3600.0 + mins as f64 * 60.0 + secs)
+        }
+        _ => Err(format!(
+            "Invalid timestamp '{raw}'. Use seconds (e.g. 90), MM:SS (e.g. 1:30), or HH:MM:SS."
+        )),
+    }
+}
+
+fn format_ytdlp_timestamp(secs: f64) -> String {
+    let whole = secs.floor() as u64;
+    let frac = secs - (whole as f64);
+    let h = whole / 3600;
+    let m = (whole % 3600) / 60;
+    let s = whole % 60;
+    if frac >= 0.001 {
+        let frac_str = format!("{:.3}", frac);
+        let trimmed_frac = frac_str
+            .trim_start_matches('0')
+            .trim_end_matches('0');
+        format!("{h:02}:{m:02}:{s:02}{trimmed_frac}")
+    } else {
+        format!("{h:02}:{m:02}:{s:02}")
+    }
+}
+
+fn format_filename_timestamp(secs: f64) -> String {
+    let whole = secs.floor() as u64;
+    let frac = secs - (whole as f64);
+    let h = whole / 3600;
+    let m = (whole % 3600) / 60;
+    let s = whole % 60;
+    let sec_part = if frac >= 0.001 {
+        let frac_str = format!("{:.2}", frac);
+        let trimmed_frac = frac_str
+            .trim_start_matches('0')
+            .trim_end_matches('0');
+        format!("{s:02}{trimmed_frac}s")
+    } else {
+        format!("{s:02}s")
+    };
+    if h > 0 {
+        format!("{h}h{m:02}m{sec_part}")
+    } else {
+        format!("{m:02}m{sec_part}")
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct DownloadOptions {
     pub output_dir: PathBuf,
@@ -343,6 +509,7 @@ pub struct DownloadOptions {
     pub embed_metadata: bool,
     pub write_subtitles: bool,
     pub allow_playlist: bool,
+    pub clip_range: Option<ClipRange>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -394,5 +561,42 @@ mod tests {
             Platform::detect_from_url("https://vimeo.com/12345").cookie_filename(),
             None
         );
+    }
+
+    #[test]
+    fn parses_valid_timestamps() {
+        assert!((parse_timestamp("45").unwrap() - 45.0).abs() < 1e-6);
+        assert!((parse_timestamp("12.5").unwrap() - 12.5).abs() < 1e-6);
+        assert!((parse_timestamp("1:30").unwrap() - 90.0).abs() < 1e-6);
+        assert!((parse_timestamp("01:02:03").unwrap() - 3723.0).abs() < 1e-6);
+        assert!((parse_timestamp("00:00:15.5").unwrap() - 15.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn rejects_invalid_timestamps_and_ranges() {
+        assert!(parse_timestamp("").is_err());
+        assert!(parse_timestamp("-5").is_err());
+        assert!(parse_timestamp("1:60").is_err());
+        assert!(parse_timestamp("1:2:3:4").is_err());
+        assert!(parse_timestamp("abc").is_err());
+
+        assert!(ClipRange::parse("", "", false).is_err());
+        assert!(ClipRange::parse("30", "30", false).is_err());
+        assert!(ClipRange::parse("1:00", "0:45", false).is_err());
+    }
+
+    #[test]
+    fn builds_clip_range_section_and_filename_tags() {
+        let full = ClipRange::parse("15", "1:30", false).unwrap();
+        assert_eq!(full.ytdlp_section_arg(), "*00:00:15-00:01:30");
+        assert_eq!(full.filename_tag(), "00m15s-01m30s");
+
+        let from_start = ClipRange::parse("", "45", false).unwrap();
+        assert_eq!(from_start.ytdlp_section_arg(), "*0-00:00:45");
+        assert_eq!(from_start.filename_tag(), "00m00s-00m45s");
+
+        let to_end = ClipRange::parse("1:02:05", "", true).unwrap();
+        assert_eq!(to_end.ytdlp_section_arg(), "*01:02:05-inf");
+        assert_eq!(to_end.filename_tag(), "1h02m05s-end");
     }
 }

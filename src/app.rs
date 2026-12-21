@@ -5,8 +5,8 @@ use crate::auth::{
 use crate::config::AppConfig;
 use crate::deps::{detect_tools, download_latest_ffmpeg, download_latest_ytdlp, ToolStatus};
 use crate::models::{
-    AudioFormat, AuthMethod, BrowserChoice, DownloadMode, DownloadOptions, DownloadProgress,
-    MediaInfo, Platform, QualityPreset, VideoContainer,
+    AudioFormat, AuthMethod, BrowserChoice, ClipRange, DownloadMode, DownloadOptions,
+    DownloadProgress, MediaInfo, Platform, QualityPreset, VideoContainer,
 };
 use crate::ytdlp::{fetch_media_info, fetch_thumbnail, run_download, WorkerEvent};
 use eframe::egui::{self, Color32, RichText, Rounding, Stroke, TextureHandle, Vec2};
@@ -19,6 +19,12 @@ pub struct YtdlpApp {
     config: AppConfig,
     url_input: String,
     custom_format_id: String,
+
+    // Time-range / clip download state (per-video, not persisted)
+    clip_enabled: bool,
+    clip_start: String,
+    clip_end: String,
+    clip_force_keyframes: bool,
 
     // Account password stays in memory only (or loaded from OS keyring on demand)
     password_input: String,
@@ -83,6 +89,10 @@ impl YtdlpApp {
             config,
             url_input: String::new(),
             custom_format_id: String::new(),
+            clip_enabled: false,
+            clip_start: String::new(),
+            clip_end: String::new(),
+            clip_force_keyframes: false,
             password_input,
             show_password: false,
             auth_section_open: false,
@@ -241,6 +251,26 @@ impl YtdlpApp {
         }
         self.save_config_silently();
 
+        let clip_range = if self.clip_enabled {
+            if !self.tools.ffmpeg_available {
+                self.status_banner = Some((
+                    BannerKind::Error,
+                    "Time-range clipping requires ffmpeg. Click 'Install ffmpeg' in the top bar first."
+                        .to_string(),
+                ));
+                return;
+            }
+            match ClipRange::parse(&self.clip_start, &self.clip_end, self.clip_force_keyframes) {
+                Ok(range) => Some(range),
+                Err(err) => {
+                    self.status_banner = Some((BannerKind::Error, err));
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+
         let opts = DownloadOptions {
             output_dir: self.config.download_dir.clone(),
             mode: self.config.mode,
@@ -252,6 +282,7 @@ impl YtdlpApp {
             embed_metadata: self.config.embed_metadata,
             write_subtitles: self.config.write_subtitles,
             allow_playlist: self.config.allow_playlist,
+            clip_range,
         };
         let auth = self.current_auth();
         let cancel_flag = Arc::new(AtomicBool::new(false));
@@ -472,6 +503,9 @@ impl YtdlpApp {
                     self.media_info = None;
                     self.thumbnail_tex = None;
                     self.status_banner = None;
+                    self.clip_enabled = false;
+                    self.clip_start.clear();
+                    self.clip_end.clear();
                 }
 
                 let fetch_btn = egui::Button::new(RichText::new("Fetch Info").strong())
@@ -789,6 +823,95 @@ impl YtdlpApp {
                     .on_hover_text("Off by default (--no-playlist) so single video links don't download entire playlists.")
                     .changed();
             });
+
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.add_enabled(
+                    !self.downloading,
+                    egui::Checkbox::new(&mut self.clip_enabled, "Download Time Range (Clip)"),
+                )
+                .on_hover_text(
+                    "Download only a specific section using --download-sections (requires ffmpeg).",
+                );
+
+                if self.clip_enabled {
+                    ui.separator();
+                    ui.label("From:");
+                    ui.add_enabled(
+                        !self.downloading,
+                        egui::TextEdit::singleline(&mut self.clip_start)
+                            .hint_text("0:00 or 15")
+                            .desired_width(84.0),
+                    );
+                    ui.label("To:");
+                    ui.add_enabled(
+                        !self.downloading,
+                        egui::TextEdit::singleline(&mut self.clip_end)
+                            .hint_text("1:30 or 90")
+                            .desired_width(84.0),
+                    );
+                    ui.add_enabled(
+                        !self.downloading,
+                        egui::Checkbox::new(&mut self.clip_force_keyframes, "Exact cut"),
+                    )
+                    .on_hover_text(
+                        "Re-encode at cut boundaries (--force-keyframes-at-cuts) for second-accurate cuts. Slower than fast keyframe cutting.",
+                    );
+
+                    if let Some(info) = &self.media_info {
+                        if info.duration_secs.is_some() {
+                            ui.label(
+                                RichText::new(format!("(Length: {})", info.formatted_duration()))
+                                    .small()
+                                    .weak(),
+                            );
+                        }
+                    }
+                }
+            });
+
+            if self.clip_enabled {
+                if !self.tools.ffmpeg_available {
+                    ui.label(
+                        RichText::new("Requires ffmpeg — click 'Install ffmpeg' in the top bar.")
+                            .small()
+                            .color(Color32::from_rgb(215, 165, 65)),
+                    );
+                } else if self.clip_start.trim().is_empty() && self.clip_end.trim().is_empty() {
+                    ui.label(
+                        RichText::new("Accepts seconds (15), MM:SS (1:30), or HH:MM:SS. Leave From or To blank for start/end.")
+                            .small()
+                            .weak(),
+                    );
+                } else {
+                    match ClipRange::parse(
+                        &self.clip_start,
+                        &self.clip_end,
+                        self.clip_force_keyframes,
+                    ) {
+                        Err(err) => {
+                            ui.label(
+                                RichText::new(err)
+                                    .small()
+                                    .color(Color32::from_rgb(240, 110, 110)),
+                            );
+                        }
+                        Ok(range) => {
+                            if let Some(dur) =
+                                self.media_info.as_ref().and_then(|info| info.duration_secs)
+                            {
+                                if range.start_secs.unwrap_or(0.0) >= dur {
+                                    ui.label(
+                                        RichText::new("Start time is beyond the video duration.")
+                                            .small()
+                                            .color(Color32::from_rgb(215, 165, 65)),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
 
             if changed {
                 self.save_config_silently();

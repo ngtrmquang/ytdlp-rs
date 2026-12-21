@@ -284,13 +284,25 @@ pub fn build_download_args(
     }
 
     // Output directory & filename template (capped title length for Windows path safety)
+    let filename_pattern = match &opts.clip_range {
+        Some(clip) => format!("%(title).155B [%(id)s] [clip {}].%(ext)s", clip.filename_tag()),
+        None => "%(title).180B [%(id)s].%(ext)s".to_string(),
+    };
     let out_template = opts
         .output_dir
-        .join("%(title).180B [%(id)s].%(ext)s")
+        .join(filename_pattern)
         .to_string_lossy()
         .to_string();
     args.push("-o".to_string());
     args.push(out_template);
+
+    if let Some(clip) = &opts.clip_range {
+        args.push("--download-sections".to_string());
+        args.push(clip.ytdlp_section_arg());
+        if clip.force_keyframes {
+            args.push("--force-keyframes-at-cuts".to_string());
+        }
+    }
 
     match opts.mode {
         DownloadMode::AudioOnly => {
@@ -524,5 +536,43 @@ mod tests {
         assert_eq!(lines[0], "first line");
         assert!(lines[1].starts_with("non-utf8: "));
         assert_eq!(lines[2], "third line");
+    }
+
+    #[test]
+    fn builds_download_sections_args_when_clip_range_set() {
+        use crate::models::{AudioFormat, AuthMethod, BrowserChoice, ClipRange, VideoContainer};
+        use std::path::PathBuf;
+
+        let opts = DownloadOptions {
+            output_dir: PathBuf::from("downloads"),
+            mode: DownloadMode::VideoAndAudio,
+            video_container: VideoContainer::Mp4,
+            audio_format: AudioFormat::Mp3,
+            quality: QualityPreset::Best,
+            custom_format_id: String::new(),
+            embed_thumbnail: false,
+            embed_metadata: false,
+            write_subtitles: false,
+            allow_playlist: false,
+            clip_range: Some(ClipRange::parse("10", "1:05", true).unwrap()),
+        };
+        let auth = AuthConfig {
+            method: AuthMethod::None,
+            browser: BrowserChoice::Chrome,
+            custom_cookies_path: String::new(),
+            username: String::new(),
+            password: String::new(),
+        };
+
+        let (args, _) = build_download_args("https://youtu.be/dQw4w9WgXcQ", &opts, &auth);
+        let idx = args
+            .iter()
+            .position(|a| a == "--download-sections")
+            .expect("missing --download-sections");
+        assert_eq!(args[idx + 1], "*00:00:10-00:01:05");
+        assert!(args.iter().any(|a| a == "--force-keyframes-at-cuts"));
+        assert!(args
+            .iter()
+            .any(|a| a.contains("[clip 00m10s-01m05s]")));
     }
 }
