@@ -74,7 +74,6 @@ impl YtdlpApp {
         apply_theme(&cc.egui_ctx, config.dark_mode);
 
         // Ensure cookies/ folder & platform template files exist locally
-        ensure_cookies_folder();
         let cookie_slots = scan_cookie_slots();
 
         // If user previously opted into OS keyring storage, load their saved password
