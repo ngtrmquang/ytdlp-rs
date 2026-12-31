@@ -1,16 +1,15 @@
 use crate::models::{
-    AudioFormat, AuthMethod, BrowserChoice, DownloadMode, QualityPreset, VideoContainer,
+    AudioFormat, AuthMethod, BrowserChoice, DownloadMode, InputMode, QualityPreset, VideoContainer,
 };
 use directories::{ProjectDirs, UserDirs};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
 
-/// Non-sensitive user preferences saved to the OS configuration directory.
-/// Passwords and cookie contents are NEVER stored in this file.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
+    pub input_mode: InputMode,
     pub download_dir: PathBuf,
     pub mode: DownloadMode,
     pub video_container: VideoContainer,
@@ -20,6 +19,9 @@ pub struct AppConfig {
     pub embed_metadata: bool,
     pub write_subtitles: bool,
     pub allow_playlist: bool,
+    pub ignore_errors: bool,
+    pub use_archive: bool,
+    pub sleep_interval_secs: u32,
     pub auth_method: AuthMethod,
     pub browser: BrowserChoice,
     pub custom_cookies_path: String,
@@ -36,6 +38,7 @@ impl Default for AppConfig {
             .unwrap_or_else(|| PathBuf::from("."));
 
         Self {
+            input_mode: InputMode::Single,
             download_dir,
             mode: DownloadMode::VideoAndAudio,
             video_container: VideoContainer::Mp4,
@@ -45,6 +48,9 @@ impl Default for AppConfig {
             embed_metadata: true,
             write_subtitles: false,
             allow_playlist: false,
+            ignore_errors: true,
+            use_archive: false,
+            sleep_interval_secs: 0,
             auth_method: AuthMethod::ProjectCookiesFolder,
             browser: BrowserChoice::Chrome,
             custom_cookies_path: String::new(),

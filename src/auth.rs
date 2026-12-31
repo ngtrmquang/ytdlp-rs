@@ -4,6 +4,14 @@ use std::path::{Path, PathBuf};
 
 const KEYRING_SERVICE: &str = "ytdlp-rs";
 
+const COOKIE_SLOTS: [(&str, &str); 5] = [
+    ("YouTube", "youtube.txt"),
+    ("X (Twitter)", "x.txt"),
+    ("TikTok", "tiktok.txt"),
+    ("Instagram", "instagram.txt"),
+    ("Patreon", "patreon.txt"),
+];
+
 #[derive(Debug, Clone)]
 pub struct AuthConfig {
     pub method: AuthMethod,
@@ -21,10 +29,6 @@ pub struct CookieSlotStatus {
     pub has_cookies: bool,
 }
 
-/// Locate the `cookies/` directory:
-/// 1. `./cookies` in current working directory (project root when developing or running alongside cookies/)
-/// 2. `<exe_dir>/cookies` next to the compiled executable
-/// 3. Fallback to `./cookies` (created on demand)
 pub fn cookies_dir() -> PathBuf {
     if let Ok(cwd) = std::env::current_dir() {
         let candidate = cwd.join("cookies");
@@ -38,7 +42,6 @@ pub fn cookies_dir() -> PathBuf {
             if candidate.is_dir() {
                 return candidate;
             }
-            // If running from target/release or target/debug, check two levels up (project root)
             if let Some(target_dir) = exe_dir.parent() {
                 if let Some(project_root) = target_dir.parent() {
                     let candidate = project_root.join("cookies");
@@ -53,20 +56,14 @@ pub fn cookies_dir() -> PathBuf {
     PathBuf::from("cookies")
 }
 
-/// Ensure the `cookies/` directory and the four platform cookie files exist locally.
 pub fn ensure_cookies_folder() -> PathBuf {
     let dir = cookies_dir();
     let _ = fs::create_dir_all(&dir);
-    for (file, label) in [
-        ("youtube.txt", "YouTube"),
-        ("x.txt", "X (Twitter)"),
-        ("tiktok.txt", "TikTok"),
-        ("instagram.txt", "Instagram"),
-    ] {
+    for (label, file) in COOKIE_SLOTS {
         let p = dir.join(file);
         if !p.exists() {
             let placeholder = format!(
-                "# Netscape HTTP Cookie File\n# Paste your exported {label} cookies below this line.\n# This file is ignored by git and will NOT be uploaded to GitHub.\n"
+                "# Netscape HTTP Cookie File\n# Paste your exported {label} cookies below this line.\n"
             );
             let _ = fs::write(&p, placeholder);
         }
@@ -74,7 +71,6 @@ pub fn ensure_cookies_folder() -> PathBuf {
     dir
 }
 
-/// Returns true if a Netscape cookies file exists and contains at least one non-comment cookie entry.
 pub fn file_has_cookies(path: &Path) -> bool {
     let Ok(content) = fs::read_to_string(path) else {
         return false;
@@ -87,13 +83,7 @@ pub fn file_has_cookies(path: &Path) -> bool {
 
 pub fn scan_cookie_slots() -> Vec<CookieSlotStatus> {
     let dir = cookies_dir();
-    let slots = [
-        ("YouTube", "youtube.txt"),
-        ("X (Twitter)", "x.txt"),
-        ("TikTok", "tiktok.txt"),
-        ("Instagram", "instagram.txt"),
-    ];
-    slots
+    COOKIE_SLOTS
         .into_iter()
         .map(|(platform, filename)| {
             let path = dir.join(filename);
@@ -108,7 +98,6 @@ pub fn scan_cookie_slots() -> Vec<CookieSlotStatus> {
         .collect()
 }
 
-/// Resolve the matching `cookies/<platform>.txt` file for a URL if it contains real cookies.
 pub fn resolve_project_cookie_for_url(url: &str) -> Option<PathBuf> {
     let platform = Platform::detect_from_url(url);
     let filename = platform.cookie_filename()?;
@@ -120,7 +109,6 @@ pub fn resolve_project_cookie_for_url(url: &str) -> Option<PathBuf> {
     }
 }
 
-/// Build CLI authentication arguments for `yt-dlp` plus a human-readable summary for the log.
 pub fn build_auth_args(auth: &AuthConfig, url: &str) -> (Vec<String>, Option<String>) {
     match auth.method {
         AuthMethod::None => (Vec::new(), None),
@@ -180,7 +168,6 @@ pub fn build_auth_args(auth: &AuthConfig, url: &str) -> (Vec<String>, Option<Str
     }
 }
 
-/// Produce a redacted copy of CLI arguments safe to display in logs.
 pub fn redact_args_for_log(args: &[String]) -> String {
     let mut out = Vec::with_capacity(args.len());
     let mut redact_next = false;
@@ -202,7 +189,6 @@ pub fn redact_args_for_log(args: &[String]) -> String {
     out.join(" ")
 }
 
-/// Save account password securely into OS Credential Manager / Keychain.
 pub fn keyring_save_password(username: &str, password: &str) -> Result<(), String> {
     if username.trim().is_empty() {
         return Err("Username is empty".to_string());
@@ -211,7 +197,6 @@ pub fn keyring_save_password(username: &str, password: &str) -> Result<(), Strin
     entry.set_password(password).map_err(|e| e.to_string())
 }
 
-/// Load account password from OS Credential Manager / Keychain.
 pub fn keyring_load_password(username: &str) -> Option<String> {
     if username.trim().is_empty() {
         return None;
@@ -220,7 +205,6 @@ pub fn keyring_load_password(username: &str) -> Option<String> {
     entry.get_password().ok()
 }
 
-/// Delete stored password from OS Credential Manager / Keychain.
 pub fn keyring_delete_password(username: &str) -> Result<(), String> {
     if username.trim().is_empty() {
         return Ok(());

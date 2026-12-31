@@ -1,12 +1,14 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::path::PathBuf;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Platform {
     YouTube,
     X,
     TikTok,
     Instagram,
+    Patreon,
     Other,
 }
 
@@ -21,6 +23,8 @@ impl Platform {
             Self::TikTok
         } else if lower.contains("instagram.com") || lower.contains("instagr.am") {
             Self::Instagram
+        } else if lower.contains("patreon.com") {
+            Self::Patreon
         } else {
             Self::Other
         }
@@ -32,6 +36,7 @@ impl Platform {
             Self::X => Some("x.txt"),
             Self::TikTok => Some("tiktok.txt"),
             Self::Instagram => Some("instagram.txt"),
+            Self::Patreon => Some("patreon.txt"),
             Self::Other => None,
         }
     }
@@ -42,9 +47,42 @@ impl Platform {
             Self::X => "X (Twitter)",
             Self::TikTok => "TikTok",
             Self::Instagram => "Instagram",
+            Self::Patreon => "Patreon",
             Self::Other => "Web",
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum InputMode {
+    #[default]
+    Single,
+    Batch,
+}
+
+pub fn parse_batch_urls(raw: &str) -> Vec<String> {
+    let mut urls = Vec::new();
+    let mut seen = HashSet::new();
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        for token in trimmed.split_whitespace() {
+            let cleaned = token.trim_matches(|c: char| {
+                matches!(c, '"' | '\'' | ',' | ';' | '<' | '>' | '(' | ')' | '[' | ']')
+            });
+            if (cleaned.starts_with("http://") || cleaned.starts_with("https://"))
+                && cleaned.len() > 10
+                && seen.insert(cleaned.to_string())
+            {
+                urls.push(cleaned.to_string());
+            }
+        }
+    }
+
+    urls
 }
 
 #[derive(Debug, Clone)]
@@ -423,21 +461,21 @@ pub fn parse_timestamp(raw: &str) -> Result<f64, String> {
             Ok(secs)
         }
         [mins_str, secs_str] => {
-            let mins: u64 = mins_str.parse().map_err(|_| {
-                format!("Invalid minutes in '{raw}'. Use MM:SS (e.g. 1:30).")
-            })?;
-            let secs: f64 = secs_str.parse().map_err(|_| {
-                format!("Invalid seconds in '{raw}'. Use MM:SS (e.g. 1:30).")
-            })?;
+            let mins: u64 = mins_str
+                .parse()
+                .map_err(|_| format!("Invalid minutes in '{raw}'. Use MM:SS (e.g. 1:30)."))?;
+            let secs: f64 = secs_str
+                .parse()
+                .map_err(|_| format!("Invalid seconds in '{raw}'. Use MM:SS (e.g. 1:30)."))?;
             if !secs.is_finite() || !(0.0..60.0).contains(&secs) {
                 return Err(format!("Seconds in '{raw}' must be between 0 and 59.99."));
             }
             Ok(mins as f64 * 60.0 + secs)
         }
         [hours_str, mins_str, secs_str] => {
-            let hours: u64 = hours_str.parse().map_err(|_| {
-                format!("Invalid hours in '{raw}'. Use HH:MM:SS (e.g. 01:02:30).")
-            })?;
+            let hours: u64 = hours_str
+                .parse()
+                .map_err(|_| format!("Invalid hours in '{raw}'. Use HH:MM:SS (e.g. 01:02:30)."))?;
             let mins: u64 = mins_str.parse().map_err(|_| {
                 format!("Invalid minutes in '{raw}'. Use HH:MM:SS (e.g. 01:02:30).")
             })?;
@@ -466,9 +504,7 @@ fn format_ytdlp_timestamp(secs: f64) -> String {
     let s = whole % 60;
     if frac >= 0.001 {
         let frac_str = format!("{:.3}", frac);
-        let trimmed_frac = frac_str
-            .trim_start_matches('0')
-            .trim_end_matches('0');
+        let trimmed_frac = frac_str.trim_start_matches('0').trim_end_matches('0');
         format!("{h:02}:{m:02}:{s:02}{trimmed_frac}")
     } else {
         format!("{h:02}:{m:02}:{s:02}")
@@ -483,9 +519,7 @@ fn format_filename_timestamp(secs: f64) -> String {
     let s = whole % 60;
     let sec_part = if frac >= 0.001 {
         let frac_str = format!("{:.2}", frac);
-        let trimmed_frac = frac_str
-            .trim_start_matches('0')
-            .trim_end_matches('0');
+        let trimmed_frac = frac_str.trim_start_matches('0').trim_end_matches('0');
         format!("{s:02}{trimmed_frac}s")
     } else {
         format!("{s:02}s")
@@ -509,6 +543,9 @@ pub struct DownloadOptions {
     pub embed_metadata: bool,
     pub write_subtitles: bool,
     pub allow_playlist: bool,
+    pub ignore_errors: bool,
+    pub use_archive: bool,
+    pub sleep_interval_secs: u32,
     pub clip_range: Option<ClipRange>,
 }
 
@@ -516,6 +553,16 @@ pub struct DownloadOptions {
 pub struct DownloadProgress {
     pub percent: f32,
     pub status: String,
+}
+
+pub const SLEEP_PRESETS: [u32; 6] = [0, 1, 2, 3, 5, 10];
+
+pub fn sleep_preset_label(secs: u32) -> String {
+    if secs == 0 {
+        "Off".to_string()
+    } else {
+        format!("{secs}s")
+    }
 }
 
 pub fn format_bytes(bytes: u64) -> String {
@@ -558,8 +605,31 @@ mod tests {
             Some("instagram.txt")
         );
         assert_eq!(
+            Platform::detect_from_url("https://www.patreon.com/posts/audio-82212301")
+                .cookie_filename(),
+            Some("patreon.txt")
+        );
+        assert_eq!(
             Platform::detect_from_url("https://vimeo.com/12345").cookie_filename(),
             None
+        );
+    }
+
+    #[test]
+    fn parses_and_deduplicates_batch_urls() {
+        let input = "\
+            # Patreon batch list\n\
+            01 https://www.patreon.com/posts/one-111\n\
+            \"https://www.patreon.com/posts/two-222\",\n\
+            https://www.patreon.com/posts/one-111\n\
+            not-a-url\n";
+        let parsed = parse_batch_urls(input);
+        assert_eq!(
+            parsed,
+            vec![
+                "https://www.patreon.com/posts/one-111".to_string(),
+                "https://www.patreon.com/posts/two-222".to_string(),
+            ]
         );
     }
 

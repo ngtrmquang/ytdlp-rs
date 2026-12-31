@@ -1,4 +1,5 @@
 use crate::config::AppConfig;
+use std::ffi::OsStr;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -20,11 +21,17 @@ pub struct ToolStatus {
     pub ffmpeg_version: Option<String>,
 }
 
-fn hidden_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
+pub fn hidden_command(program: impl AsRef<OsStr>) -> Command {
     let mut cmd = Command::new(program);
     cmd.stdin(Stdio::null())
         .env("PYTHONUTF8", "1")
         .env("PYTHONIOENCODING", "utf-8:replace");
+    if let Some(bin_dir) = AppConfig::data_bin_dir() {
+        let sep = if cfg!(windows) { ";" } else { ":" };
+        let existing_path = std::env::var_os("PATH").unwrap_or_default();
+        let new_path = format!("{}{}{}", bin_dir.display(), sep, existing_path.to_string_lossy());
+        cmd.env("PATH", new_path);
+    }
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
     cmd
@@ -71,22 +78,24 @@ fn check_version(program: &Path, flag: &str) -> Option<String> {
     text.lines().next().map(|l| l.trim().to_string())
 }
 
-pub fn detect_tools() -> ToolStatus {
-    let mut status = ToolStatus::default();
-
-    // 1. Check managed local bin first, then exe sibling, then PATH
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Some(p) = managed_ytdlp_path() {
+fn binary_candidates(managed: Option<PathBuf>, binary_name: &str) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(p) = managed {
         candidates.push(p);
     }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            candidates.push(dir.join(ytdlp_binary_name()));
+            candidates.push(dir.join(binary_name));
         }
     }
-    candidates.push(PathBuf::from(ytdlp_binary_name()));
+    candidates.push(PathBuf::from(binary_name));
+    candidates
+}
 
-    for candidate in candidates {
+pub fn detect_tools() -> ToolStatus {
+    let mut status = ToolStatus::default();
+
+    for candidate in binary_candidates(managed_ytdlp_path(), ytdlp_binary_name()) {
         if let Some(ver) = check_version(&candidate, "--version") {
             status.ytdlp_path = Some(candidate);
             status.ytdlp_version = Some(ver);
@@ -94,20 +103,7 @@ pub fn detect_tools() -> ToolStatus {
         }
     }
 
-    // 2. Check ffmpeg
-    let ffmpeg_name = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
-    let mut ff_candidates = Vec::new();
-    if let Some(dir) = AppConfig::data_bin_dir() {
-        ff_candidates.push(dir.join(ffmpeg_name));
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            ff_candidates.push(dir.join(ffmpeg_name));
-        }
-    }
-    ff_candidates.push(PathBuf::from(ffmpeg_name));
-
-    for candidate in ff_candidates {
+    for candidate in binary_candidates(managed_ffmpeg_path(), ffmpeg_binary_name()) {
         if let Some(ver) = check_version(&candidate, "-version") {
             status.ffmpeg_available = true;
             status.ffmpeg_version = Some(ver);
@@ -118,8 +114,6 @@ pub fn detect_tools() -> ToolStatus {
     status
 }
 
-/// Build a `ureq::Agent` configured with the OS native TLS backend
-/// (SChannel on Windows, Security.framework on macOS, OpenSSL on Linux).
 pub fn http_agent() -> Result<ureq::Agent, String> {
     let tls = native_tls::TlsConnector::new()
         .map_err(|e| format!("Failed to initialize TLS backend: {e}"))?;
@@ -129,7 +123,6 @@ pub fn http_agent() -> Result<ureq::Agent, String> {
         .build())
 }
 
-/// Download the latest official `yt-dlp` release binary from GitHub into the app data `bin/` folder.
 pub fn download_latest_ytdlp() -> Result<PathBuf, String> {
     let dest = managed_ytdlp_path()
         .ok_or_else(|| "Could not locate local application data directory".to_string())?;
@@ -213,7 +206,6 @@ fn install_binary_from_extracted(src: &Path, dest: &Path) -> Result<(), String> 
     Ok(())
 }
 
-/// Download and extract the latest `ffmpeg` (and `ffprobe` if bundled) into the app data `bin/` folder.
 pub fn download_latest_ffmpeg() -> Result<PathBuf, String> {
     let dest = managed_ffmpeg_path()
         .ok_or_else(|| "Could not locate local application data directory".to_string())?;
@@ -252,8 +244,8 @@ pub fn download_latest_ffmpeg() -> Result<PathBuf, String> {
         .map_err(|e| format!("Failed to download ffmpeg: {e}"))?;
 
     let mut reader = response.into_reader();
-    let mut file =
-        fs::File::create(&archive_path).map_err(|e| format!("Failed to create temp archive: {e}"))?;
+    let mut file = fs::File::create(&archive_path)
+        .map_err(|e| format!("Failed to create temp archive: {e}"))?;
     std::io::copy(&mut reader, &mut file)
         .map_err(|e| format!("Failed while downloading ffmpeg archive: {e}"))?;
     file.flush().map_err(|e| e.to_string())?;
@@ -275,7 +267,10 @@ pub fn download_latest_ffmpeg() -> Result<PathBuf, String> {
         let _ = fs::remove_file(&archive_path);
         let _ = fs::remove_dir_all(&extract_dir);
         return Err(if stderr.is_empty() {
-            format!("Failed to extract ffmpeg archive (exit {:?})", tar_output.status.code())
+            format!(
+                "Failed to extract ffmpeg archive (exit {:?})",
+                tar_output.status.code()
+            )
         } else {
             format!("Failed to extract ffmpeg archive: {stderr}")
         });

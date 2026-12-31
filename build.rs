@@ -8,7 +8,9 @@ fn main() {
             res.set_icon("assets/icon.ico");
             res.set("ProductName", "ytdlp-rs");
             res.set("FileDescription", "ytdlp-rs — Lightweight Media Downloader");
-            res.compile().expect("Failed to compile Windows icon resource");
+            if let Err(err) = res.compile() {
+                println!("cargo:warning=Windows icon resource skipped: {err}");
+            }
         }
     }
 }

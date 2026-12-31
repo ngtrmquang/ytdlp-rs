@@ -5,8 +5,9 @@ use crate::auth::{
 use crate::config::AppConfig;
 use crate::deps::{detect_tools, download_latest_ffmpeg, download_latest_ytdlp, ToolStatus};
 use crate::models::{
-    AudioFormat, AuthMethod, BrowserChoice, ClipRange, DownloadMode, DownloadOptions,
-    DownloadProgress, MediaInfo, Platform, QualityPreset, VideoContainer,
+    parse_batch_urls, sleep_preset_label, AudioFormat, AuthMethod, BrowserChoice, ClipRange,
+    DownloadMode, DownloadOptions, DownloadProgress, InputMode, MediaInfo, Platform, QualityPreset,
+    VideoContainer, SLEEP_PRESETS,
 };
 use crate::ytdlp::{fetch_media_info, fetch_thumbnail, run_download, WorkerEvent};
 use eframe::egui::{self, Color32, RichText, Rounding, Stroke, TextureHandle, Vec2};
@@ -18,44 +19,38 @@ use std::thread;
 pub struct YtdlpApp {
     config: AppConfig,
     url_input: String,
+    batch_input: String,
     custom_format_id: String,
 
-    // Time-range / clip download state (per-video, not persisted)
     clip_enabled: bool,
     clip_start: String,
     clip_end: String,
     clip_force_keyframes: bool,
 
-    // Account password stays in memory only (or loaded from OS keyring on demand)
     password_input: String,
     show_password: bool,
     auth_section_open: bool,
     cookie_slots: Vec<CookieSlotStatus>,
 
-    // Dependency status
     tools: ToolStatus,
     checking_tools: bool,
     updating_ytdlp: bool,
     updating_ffmpeg: bool,
 
-    // Preview state
     fetching_info: bool,
     media_info: Option<MediaInfo>,
     thumbnail_tex: Option<TextureHandle>,
     loading_thumbnail: bool,
     formats_expanded: bool,
 
-    // Download state
     downloading: bool,
     progress: DownloadProgress,
     cancel_flag: Option<Arc<AtomicBool>>,
 
-    // Feedback & logs
     status_banner: Option<(BannerKind, String)>,
     logs: Vec<String>,
     show_logs: bool,
 
-    // Background worker channel
     tx: Sender<WorkerEvent>,
     rx: Receiver<WorkerEvent>,
 }
@@ -73,10 +68,8 @@ impl YtdlpApp {
         configure_fallback_fonts(&cc.egui_ctx);
         apply_theme(&cc.egui_ctx, config.dark_mode);
 
-        // Ensure cookies/ folder & platform template files exist locally
         let cookie_slots = scan_cookie_slots();
 
-        // If user previously opted into OS keyring storage, load their saved password
         let password_input = if config.remember_password && !config.saved_username.is_empty() {
             keyring_load_password(&config.saved_username).unwrap_or_default()
         } else {
@@ -87,6 +80,7 @@ impl YtdlpApp {
         let mut app = Self {
             config,
             url_input: String::new(),
+            batch_input: String::new(),
             custom_format_id: String::new(),
             clip_enabled: false,
             clip_start: String::new(),
@@ -180,7 +174,10 @@ impl YtdlpApp {
     fn trigger_fetch_info(&mut self, ctx: egui::Context) {
         let url = self.url_input.trim().to_string();
         if url.is_empty() {
-            self.status_banner = Some((BannerKind::Error, "Please enter a video URL first.".to_string()));
+            self.status_banner = Some((
+                BannerKind::Error,
+                "Please enter a video URL first.".to_string(),
+            ));
             return;
         }
         let Some(ytdlp_path) = self.tools.ytdlp_path.clone() else {
@@ -216,12 +213,79 @@ impl YtdlpApp {
         });
     }
 
-    fn trigger_download(&mut self, ctx: egui::Context) {
-        let url = self.url_input.trim().to_string();
-        if url.is_empty() {
-            self.status_banner = Some((BannerKind::Error, "Please enter a URL to download.".to_string()));
+    fn import_batch_file(&mut self) {
+        let Some(file) = rfd::FileDialog::new()
+            .add_filter("URL List", &["txt", "csv", "md", "html"])
+            .pick_file()
+        else {
             return;
+        };
+
+        match std::fs::read_to_string(&file) {
+            Ok(contents) => {
+                let extracted = parse_batch_urls(&contents);
+                if extracted.is_empty() {
+                    self.status_banner = Some((
+                        BannerKind::Error,
+                        format!("No valid HTTP/HTTPS URLs found in {}", file.display()),
+                    ));
+                    return;
+                }
+                let mut combined = self.batch_input.clone();
+                if !combined.trim().is_empty() && !combined.ends_with('\n') {
+                    combined.push('\n');
+                }
+                combined.push_str(&extracted.join("\n"));
+                let deduped = parse_batch_urls(&combined);
+                self.batch_input = deduped.join("\n");
+                self.status_banner = Some((
+                    BannerKind::Info,
+                    format!(
+                        "Loaded {} URL(s) from {} ({} total queued).",
+                        extracted.len(),
+                        file.file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("file"),
+                        deduped.len()
+                    ),
+                ));
+            }
+            Err(e) => {
+                self.status_banner = Some((
+                    BannerKind::Error,
+                    format!("Failed to read file {}: {e}", file.display()),
+                ));
+            }
         }
+    }
+
+    fn trigger_download(&mut self, ctx: egui::Context) {
+        let urls: Vec<String> = match self.config.input_mode {
+            InputMode::Single => {
+                let u = self.url_input.trim().to_string();
+                if u.is_empty() {
+                    self.status_banner = Some((
+                        BannerKind::Error,
+                        "Please enter a URL to download.".to_string(),
+                    ));
+                    return;
+                }
+                vec![u]
+            }
+            InputMode::Batch => {
+                let parsed = parse_batch_urls(&self.batch_input);
+                if parsed.is_empty() {
+                    self.status_banner = Some((
+                        BannerKind::Error,
+                        "Please paste at least one valid HTTP/HTTPS URL or load a .txt file."
+                            .to_string(),
+                    ));
+                    return;
+                }
+                parsed
+            }
+        };
+
         let Some(ytdlp_path) = self.tools.ytdlp_path.clone() else {
             self.status_banner = Some((
                 BannerKind::Error,
@@ -240,7 +304,6 @@ impl YtdlpApp {
             }
         }
 
-        // Persist password in OS keyring if requested
         if self.config.auth_method == AuthMethod::UsernamePassword
             && self.config.remember_password
             && !self.config.saved_username.trim().is_empty()
@@ -281,6 +344,9 @@ impl YtdlpApp {
             embed_metadata: self.config.embed_metadata,
             write_subtitles: self.config.write_subtitles,
             allow_playlist: self.config.allow_playlist,
+            ignore_errors: self.config.ignore_errors,
+            use_archive: self.config.use_archive,
+            sleep_interval_secs: self.config.sleep_interval_secs,
             clip_range,
         };
         let auth = self.current_auth();
@@ -289,7 +355,11 @@ impl YtdlpApp {
         self.downloading = true;
         self.progress = DownloadProgress {
             percent: 0.0,
-            status: "Starting download...".to_string(),
+            status: if urls.len() > 1 {
+                format!("Starting batch download ({} URLs)...", urls.len())
+            } else {
+                "Starting download...".to_string()
+            },
         };
         self.status_banner = None;
         self.logs.clear();
@@ -299,7 +369,7 @@ impl YtdlpApp {
             let repaint_ctx = ctx.clone();
             run_download(
                 &ytdlp_path,
-                &url,
+                &urls,
                 &opts,
                 &auth,
                 cancel_flag,
@@ -377,7 +447,7 @@ impl YtdlpApp {
                     }
                 }
                 WorkerEvent::DownloadLog(line) => {
-                    if self.logs.len() >= 500 {
+                    if self.logs.len() >= 1000 {
                         self.logs.remove(0);
                     }
                     self.logs.push(line);
@@ -405,14 +475,17 @@ impl YtdlpApp {
         ui.horizontal(|ui| {
             ui.heading(RichText::new("ytdlp-rs").strong().size(22.0));
             ui.label(
-                RichText::new("YouTube • TikTok • X • Instagram • 1000+ sites")
+                RichText::new("YouTube • TikTok • X • Instagram • Patreon • 1000+ sites")
                     .weak()
                     .size(12.0),
             );
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                // Theme toggle
-                let theme_label = if self.config.dark_mode { "Light" } else { "Dark" };
+                let theme_label = if self.config.dark_mode {
+                    "Light"
+                } else {
+                    "Dark"
+                };
                 if ui.small_button(theme_label).clicked() {
                     self.config.dark_mode = !self.config.dark_mode;
                     apply_theme(ctx, self.config.dark_mode);
@@ -421,7 +494,6 @@ impl YtdlpApp {
 
                 ui.separator();
 
-                // ffmpeg badge & Install button
                 if self.updating_ffmpeg {
                     ui.spinner();
                     ui.label("Installing ffmpeg...");
@@ -435,16 +507,18 @@ impl YtdlpApp {
                 } else {
                     if ui
                         .small_button("Install ffmpeg")
-                        .on_hover_text("1-click download ffmpeg for merging 1080p+ video and audio conversion")
+                        .on_hover_text(
+                            "1-click download ffmpeg for merging 1080p+ video and audio conversion",
+                        )
                         .clicked()
                     {
                         self.trigger_ffmpeg_download(ctx.clone());
                     }
-                    pill(ui, "ffmpeg: Missing", Color32::from_rgb(185, 110, 20))
-                        .on_hover_text("Install ffmpeg to merge 1080p+ video and convert audio (MP3/M4A/FLAC).");
+                    pill(ui, "ffmpeg: Missing", Color32::from_rgb(185, 110, 20)).on_hover_text(
+                        "Install ffmpeg to merge 1080p+ video and convert audio (MP3/M4A/FLAC).",
+                    );
                 }
 
-                // yt-dlp badge & Install/Update button
                 if self.updating_ytdlp {
                     ui.spinner();
                     ui.label("Updating yt-dlp...");
@@ -476,50 +550,159 @@ impl YtdlpApp {
 
     fn render_url_bar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         card_frame(ui, |ui| {
+            let mut mode_changed = false;
+            let batch_urls = if self.config.input_mode == InputMode::Batch {
+                parse_batch_urls(&self.batch_input)
+            } else {
+                Vec::new()
+            };
+
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Media URL").strong());
-                let platform = Platform::detect_from_url(&self.url_input);
-                if !self.url_input.trim().is_empty() {
-                    pill(ui, platform.display_name(), Color32::from_rgb(56, 110, 196));
+                ui.label(RichText::new("Media Source").strong());
+                ui.add_space(4.0);
+                if ui
+                    .add_enabled(
+                        !self.downloading,
+                        egui::SelectableLabel::new(
+                            self.config.input_mode == InputMode::Single,
+                            "Single URL",
+                        ),
+                    )
+                    .clicked()
+                {
+                    self.config.input_mode = InputMode::Single;
+                    mode_changed = true;
+                }
+                if ui
+                    .add_enabled(
+                        !self.downloading,
+                        egui::SelectableLabel::new(
+                            self.config.input_mode == InputMode::Batch,
+                            "Batch URLs",
+                        ),
+                    )
+                    .clicked()
+                {
+                    self.config.input_mode = InputMode::Batch;
+                    mode_changed = true;
+                }
+
+                match self.config.input_mode {
+                    InputMode::Single => {
+                        let platform = Platform::detect_from_url(&self.url_input);
+                        if !self.url_input.trim().is_empty() {
+                            pill(ui, platform.display_name(), Color32::from_rgb(56, 110, 196));
+                        }
+                    }
+                    InputMode::Batch => {
+                        let count = batch_urls.len();
+                        let badge_color = if count > 0 {
+                            Color32::from_rgb(34, 139, 87)
+                        } else {
+                            Color32::from_rgb(105, 110, 120)
+                        };
+                        pill(
+                            ui,
+                            &format!("{count} URL{}", if count == 1 { "" } else { "s" }),
+                            badge_color,
+                        );
+
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add_enabled(!self.downloading, egui::Button::new("Clear"))
+                                .clicked()
+                            {
+                                self.batch_input.clear();
+                                self.status_banner = None;
+                            }
+                            if ui
+                                .add_enabled(
+                                    !self.downloading && !batch_urls.is_empty(),
+                                    egui::Button::new("Clean & Deduplicate"),
+                                )
+                                .on_hover_text(
+                                    "Extract valid HTTP/HTTPS links and remove duplicate URLs",
+                                )
+                                .clicked()
+                            {
+                                self.batch_input = batch_urls.join("\n");
+                            }
+                            if ui
+                                .add_enabled(!self.downloading, egui::Button::new("Load .txt..."))
+                                .on_hover_text("Import URLs from a .txt, .csv, .md, or .html file")
+                                .clicked()
+                            {
+                                self.import_batch_file();
+                            }
+                        });
+                    }
                 }
             });
+
+            if mode_changed {
+                self.save_config_silently();
+            }
+
             ui.add_space(4.0);
 
-            ui.horizontal(|ui| {
-                let text_edit = egui::TextEdit::singleline(&mut self.url_input)
-                    .hint_text("Paste a YouTube, TikTok, X (Twitter), Instagram, or any yt-dlp URL...")
-                    .desired_width(ui.available_width() - 165.0);
-                let resp = ui.add_enabled(!self.downloading, text_edit);
-                if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                    self.trigger_fetch_info(ctx.clone());
-                }
+            match self.config.input_mode {
+                InputMode::Single => {
+                    ui.horizontal(|ui| {
+                        let text_edit = egui::TextEdit::singleline(&mut self.url_input)
+                            .hint_text(
+                                "Paste a YouTube, TikTok, X, Instagram, Patreon, or any yt-dlp URL...",
+                            )
+                            .desired_width(ui.available_width() - 165.0);
+                        let resp = ui.add_enabled(!self.downloading, text_edit);
+                        if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            self.trigger_fetch_info(ctx.clone());
+                        }
 
-                if ui
-                    .add_enabled(!self.downloading, egui::Button::new("Clear"))
-                    .clicked()
-                {
-                    self.url_input.clear();
-                    self.media_info = None;
-                    self.thumbnail_tex = None;
-                    self.status_banner = None;
-                    self.clip_enabled = false;
-                    self.clip_start.clear();
-                    self.clip_end.clear();
-                }
+                        if ui
+                            .add_enabled(!self.downloading, egui::Button::new("Clear"))
+                            .clicked()
+                        {
+                            self.url_input.clear();
+                            self.media_info = None;
+                            self.thumbnail_tex = None;
+                            self.status_banner = None;
+                            self.clip_enabled = false;
+                            self.clip_start.clear();
+                            self.clip_end.clear();
+                        }
 
-                let fetch_btn = egui::Button::new(RichText::new("Fetch Info").strong())
-                    .min_size(Vec2::new(96.0, 24.0));
-                if ui
-                    .add_enabled(!self.fetching_info && !self.downloading, fetch_btn)
-                    .clicked()
-                {
-                    self.trigger_fetch_info(ctx.clone());
+                        let fetch_btn = egui::Button::new(RichText::new("Fetch Info").strong())
+                            .min_size(Vec2::new(96.0, 24.0));
+                        if ui
+                            .add_enabled(!self.fetching_info && !self.downloading, fetch_btn)
+                            .clicked()
+                        {
+                            self.trigger_fetch_info(ctx.clone());
+                        }
+                    });
                 }
-            });
+                InputMode::Batch => {
+                    egui::ScrollArea::vertical()
+                        .id_salt("batch_urls_scroll")
+                        .max_height(125.0)
+                        .show(ui, |ui| {
+                            let editor = egui::TextEdit::multiline(&mut self.batch_input)
+                                .hint_text(
+                                    "Paste multiple URLs (one per line) or click 'Load .txt...'\nLines starting with # and duplicate URLs are ignored automatically.",
+                                )
+                                .desired_rows(5)
+                                .desired_width(f32::INFINITY);
+                            ui.add_enabled(!self.downloading, editor);
+                        });
+                }
+            }
         });
     }
 
     fn render_preview(&mut self, ui: &mut egui::Ui) {
+        if self.config.input_mode != InputMode::Single {
+            return;
+        }
         if !self.fetching_info && self.media_info.is_none() {
             return;
         }
@@ -538,7 +721,6 @@ impl YtdlpApp {
             };
 
             ui.horizontal_top(|ui| {
-                // Thumbnail area
                 let thumb_box = Vec2::new(220.0, 124.0);
                 if let Some(tex) = &self.thumbnail_tex {
                     let size = fit_aspect(tex.size_vec2(), thumb_box);
@@ -566,7 +748,6 @@ impl YtdlpApp {
 
                 ui.add_space(10.0);
 
-                // Metadata details
                 ui.vertical(|ui| {
                     ui.label(RichText::new(&info.title).strong().size(15.5));
                     ui.add_space(4.0);
@@ -632,10 +813,7 @@ impl YtdlpApp {
                                     let selected = self.config.quality
                                         == QualityPreset::CustomFormatId
                                         && self.custom_format_id == fmt.format_id;
-                                    if ui
-                                        .selectable_label(selected, &fmt.format_id)
-                                        .clicked()
-                                    {
+                                    if ui.selectable_label(selected, &fmt.format_id).clicked() {
                                         self.config.quality = QualityPreset::CustomFormatId;
                                         self.custom_format_id = fmt.format_id.clone();
                                     }
@@ -819,8 +997,50 @@ impl YtdlpApp {
                     .changed();
                 changed |= ui
                     .checkbox(&mut self.config.allow_playlist, "Allow Playlist")
-                    .on_hover_text("Off by default (--no-playlist) so single video links don't download entire playlists.")
+                    .on_hover_text(
+                        "Off by default (--no-playlist) so single media links do not expand entire playlists.",
+                    )
                     .changed();
+            });
+
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                changed |= ui
+                    .checkbox(&mut self.config.ignore_errors, "Skip Locked / Failed Items")
+                    .on_hover_text(
+                        "Continue downloading remaining items when a batch or playlist item is locked or unavailable (--ignore-errors).",
+                    )
+                    .changed();
+                changed |= ui
+                    .checkbox(&mut self.config.use_archive, "Skip Downloaded (Archive)")
+                    .on_hover_text(
+                        "Record completed IDs in download-archive.txt inside the Download Folder so resumed batches skip already downloaded files.",
+                    )
+                    .changed();
+
+                ui.separator();
+                ui.label("Item Delay:");
+                egui::ComboBox::from_id_salt("sleep_interval")
+                    .selected_text(sleep_preset_label(self.config.sleep_interval_secs))
+                    .width(68.0)
+                    .show_ui(ui, |ui| {
+                        for secs in SLEEP_PRESETS {
+                            if ui
+                                .selectable_value(
+                                    &mut self.config.sleep_interval_secs,
+                                    secs,
+                                    sleep_preset_label(secs),
+                                )
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                        }
+                    })
+                    .response
+                    .on_hover_text(
+                        "Pause between downloads (--sleep-interval) to avoid HTTP 429 rate limits on large batches.",
+                    );
             });
 
             ui.add_space(4.0);
@@ -854,16 +1074,18 @@ impl YtdlpApp {
                         egui::Checkbox::new(&mut self.clip_force_keyframes, "Exact cut"),
                     )
                     .on_hover_text(
-                        "Re-encode at cut boundaries (--force-keyframes-at-cuts) for second-accurate cuts. Slower than fast keyframe cutting.",
+                        "Re-encode at cut boundaries (--force-keyframes-at-cuts) for second-accurate cuts.",
                     );
 
-                    if let Some(info) = &self.media_info {
-                        if info.duration_secs.is_some() {
-                            ui.label(
-                                RichText::new(format!("(Length: {})", info.formatted_duration()))
-                                    .small()
-                                    .weak(),
-                            );
+                    if self.config.input_mode == InputMode::Single {
+                        if let Some(info) = &self.media_info {
+                            if info.duration_secs.is_some() {
+                                ui.label(
+                                    RichText::new(format!("(Length: {})", info.formatted_duration()))
+                                        .small()
+                                        .weak(),
+                                );
+                            }
                         }
                     }
                 }
@@ -878,9 +1100,11 @@ impl YtdlpApp {
                     );
                 } else if self.clip_start.trim().is_empty() && self.clip_end.trim().is_empty() {
                     ui.label(
-                        RichText::new("Accepts seconds (15), MM:SS (1:30), or HH:MM:SS. Leave From or To blank for start/end.")
-                            .small()
-                            .weak(),
+                        RichText::new(
+                            "Accepts seconds (15), MM:SS (1:30), or HH:MM:SS. Leave From or To blank for start/end.",
+                        )
+                        .small()
+                        .weak(),
                     );
                 } else {
                     match ClipRange::parse(
@@ -896,15 +1120,17 @@ impl YtdlpApp {
                             );
                         }
                         Ok(range) => {
-                            if let Some(dur) =
-                                self.media_info.as_ref().and_then(|info| info.duration_secs)
-                            {
-                                if range.start_secs.unwrap_or(0.0) >= dur {
-                                    ui.label(
-                                        RichText::new("Start time is beyond the video duration.")
-                                            .small()
-                                            .color(Color32::from_rgb(215, 165, 65)),
-                                    );
+                            if self.config.input_mode == InputMode::Single {
+                                if let Some(dur) =
+                                    self.media_info.as_ref().and_then(|info| info.duration_secs)
+                                {
+                                    if range.start_secs.unwrap_or(0.0) >= dur {
+                                        ui.label(
+                                            RichText::new("Start time is beyond the video duration.")
+                                                .small()
+                                                .color(Color32::from_rgb(215, 165, 65)),
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -934,9 +1160,11 @@ impl YtdlpApp {
                     Color32::from_rgb(76, 98, 140),
                 );
                 ui.label(
-                    RichText::new("Required for private/age-restricted YouTube, TikTok, X, Instagram")
-                        .small()
-                        .weak(),
+                    RichText::new(
+                        "Required for private/age-restricted YouTube, TikTok, X, Instagram, Patreon",
+                    )
+                    .small()
+                    .weak(),
                 );
             });
 
@@ -987,7 +1215,7 @@ impl YtdlpApp {
                         }
                         ui.label(
                             RichText::new(
-                                "Auto-picks youtube.txt, x.txt, tiktok.txt, or instagram.txt based on URL (git-ignored).",
+                                "Auto-picks youtube.txt, x.txt, tiktok.txt, instagram.txt, or patreon.txt based on URL.",
                             )
                             .small()
                             .weak(),
@@ -1010,9 +1238,11 @@ impl YtdlpApp {
                                 }
                             });
                         ui.label(
-                            RichText::new("Reads cookies directly via --cookies-from-browser (close browser if locked on Windows).")
-                                .small()
-                                .weak(),
+                            RichText::new(
+                                "Reads cookies directly via --cookies-from-browser (close browser if locked on Windows).",
+                            )
+                            .small()
+                            .weak(),
                         );
                     });
                 }
@@ -1044,7 +1274,7 @@ impl YtdlpApp {
                 AuthMethod::UsernamePassword => {
                     ui.label(
                         RichText::new(
-                            "Note: TikTok, X, and Instagram usually require Cookies instead of username/password due to 2FA/CAPTCHA.",
+                            "Note: Most modern platforms require Cookies instead of username/password due to 2FA/CAPTCHA.",
                         )
                         .small()
                         .color(Color32::from_rgb(215, 165, 65)),
@@ -1112,9 +1342,11 @@ impl YtdlpApp {
                 }
                 AuthMethod::None => {
                     ui.label(
-                        RichText::new("No authentication will be passed to yt-dlp (works for most public videos).")
-                            .small()
-                            .weak(),
+                        RichText::new(
+                            "No authentication will be passed to yt-dlp (works for most public media).",
+                        )
+                        .small()
+                        .weak(),
                     );
                 }
             }
@@ -1127,7 +1359,6 @@ impl YtdlpApp {
 
     fn render_footer(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         card_frame(ui, |ui| {
-            // Status banner if present
             if let Some((kind, msg)) = &self.status_banner {
                 let (bg, fg) = match kind {
                     BannerKind::Info => (
@@ -1153,15 +1384,12 @@ impl YtdlpApp {
                 ui.add_space(6.0);
             }
 
-            // Progress bar & primary download / cancel buttons
             ui.horizontal(|ui| {
                 if self.downloading {
                     if ui
                         .add(
                             egui::Button::new(
-                                RichText::new("Cancel")
-                                    .strong()
-                                    .color(Color32::WHITE),
+                                RichText::new("Cancel").strong().color(Color32::WHITE),
                             )
                             .fill(Color32::from_rgb(190, 50, 50))
                             .min_size(Vec2::new(115.0, 32.0)),
@@ -1173,20 +1401,34 @@ impl YtdlpApp {
                         }
                     }
                 } else {
-                    let can_download = !self.url_input.trim().is_empty()
-                        && self.tools.ytdlp_path.is_some()
-                        && !self.fetching_info;
+                    let (has_input, btn_label) = match self.config.input_mode {
+                        InputMode::Single => {
+                            (!self.url_input.trim().is_empty(), "Download".to_string())
+                        }
+                        InputMode::Batch => {
+                            let count = parse_batch_urls(&self.batch_input).len();
+                            let label = if count > 0 {
+                                format!("Download Batch ({count})")
+                            } else {
+                                "Download Batch".to_string()
+                            };
+                            (count > 0, label)
+                        }
+                    };
+
+                    let can_download =
+                        has_input && self.tools.ytdlp_path.is_some() && !self.fetching_info;
                     if ui
                         .add_enabled(
                             can_download,
                             egui::Button::new(
-                                RichText::new("Download")
+                                RichText::new(btn_label)
                                     .strong()
                                     .size(14.5)
                                     .color(Color32::WHITE),
                             )
                             .fill(Color32::from_rgb(38, 128, 225))
-                            .min_size(Vec2::new(130.0, 32.0)),
+                            .min_size(Vec2::new(150.0, 32.0)),
                         )
                         .clicked()
                     {
@@ -1272,8 +1514,6 @@ impl eframe::App for YtdlpApp {
     }
 }
 
-/// Register an OS system font as a fallback so Vietnamese and other Unicode
-/// characters render cleanly instead of missing-glyph boxes.
 fn configure_fallback_fonts(ctx: &egui::Context) {
     let candidates: &[&str] = if cfg!(windows) {
         &[
@@ -1328,7 +1568,10 @@ fn apply_theme(ctx: &egui::Context, dark: bool) {
 
 fn card_frame(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
     let bg = ui.visuals().faint_bg_color;
-    let stroke = Stroke::new(1.0_f32, ui.visuals().widgets.noninteractive.bg_stroke.color);
+    let stroke = Stroke::new(
+        1.0_f32,
+        ui.visuals().widgets.noninteractive.bg_stroke.color,
+    );
     egui::Frame::none()
         .fill(bg)
         .stroke(stroke)
